@@ -22,6 +22,7 @@
         "core:window:allow-current-monitor",
         "core:webview:allow-create-webview-window",
         "core:webview:allow-get-all-webviews",
+        "core:path:default",
         "opener:default",
         {
             "identifier": "opener:allow-open-path",
@@ -40,6 +41,7 @@
         "log:default",
         "fs:default",
         "fs:allow-read-file",
+        "fs:allow-stat",
         "fs:write-all",
         "clipboard-manager:allow-write-text",
         "fs:scope-home-recursive",

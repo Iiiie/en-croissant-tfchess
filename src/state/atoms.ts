@@ -304,6 +304,12 @@ export const intermissionVolumeAtom = atomWithStorage<number>(
     undefined,
     { getOnInit: true },
 );
+export const intermissionExternalVideoPlayerAtom = atomWithStorage<boolean>(
+    "intermission-external-video-player",
+    false,
+    undefined,
+    { getOnInit: true },
+);
 export const gameNarrativeModeAtom = atomWithStorage<boolean>("game-narrative-mode", true);
 
 // Settings

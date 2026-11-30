@@ -15,7 +15,8 @@ import {
 import { IconVolume, IconVolumeOff, IconX } from "@tabler/icons-react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useAtom } from "jotai";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { useAtom, useAtomValue } from "jotai";
 import {
   type CSSProperties,
   useCallback,
@@ -25,8 +26,14 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { notifications } from "@mantine/notifications";
+import { commands } from "@/bindings/generated";
 import LocalMedia from "@/components/common/LocalMedia";
-import { intermissionSoundEnabledAtom, intermissionVolumeAtom } from "@/state/atoms";
+import {
+  intermissionExternalVideoPlayerAtom,
+  intermissionSoundEnabledAtom,
+  intermissionVolumeAtom,
+} from "@/state/atoms";
 import {
   BEAT_LEAD_MS,
   bpmToIntervalMs,
@@ -34,6 +41,7 @@ import {
   remainingTenthsAt,
 } from "@/utils/intermissionTiming";
 import { prepareTick, startTickTicker } from "@/utils/sound";
+import { shouldOpenIntermissionVideoExternally } from "@/utils/roleplay";
 import { type GameSide, type IntermissionEndReason, isVideoFileName } from "@/utils/playerProfile";
 import {
   emitIntermissionEnded,
@@ -46,6 +54,25 @@ function useIntermissionSound() {
   const [enabled, setEnabled] = useAtom(intermissionSoundEnabledAtom);
   const [volume, setVolume] = useAtom(intermissionVolumeAtom);
   return { enabled, setEnabled, volume, setVolume };
+}
+
+async function openVideoExternally(path: string): Promise<boolean> {
+  try {
+    const result = await commands.openWithSystemPlayer(path);
+    if (result.status === "ok" && result.data) {
+      return true;
+    }
+  } catch (error) {
+    console.warn("[intermission] native system player failed:", error);
+  }
+
+  try {
+    await openPath(path);
+    return true;
+  } catch (error) {
+    console.warn("[intermission] opener plugin failed:", error);
+    return false;
+  }
 }
 
 function IntermissionSoundControls({ hasVideo }: { hasVideo: boolean }) {
@@ -98,8 +125,36 @@ function SidePanel({
 }) {
   const { t } = useTranslation();
   const { enabled: soundEnabled, volume } = useIntermissionSound();
+  const externalVideoPlayer = useAtomValue(intermissionExternalVideoPlayerAtom);
+  const [failedLaunch, setFailedLaunch] = useState<string | null>(null);
+  const launchedExternalRef = useRef<string | null>(null);
   const sidePayload = payload.sides[side];
+  const image = sidePayload.image;
+  const launchKey = `${payload.id}:${side}`;
+  const externalVideoActive =
+    shouldOpenIntermissionVideoExternally(image, externalVideoPlayer) && failedLaunch !== launchKey;
   const label = side === "white" ? t("Roleplay.White") : t("Roleplay.Black");
+
+  useEffect(() => {
+    if (!externalVideoActive || !image) {
+      return;
+    }
+    if (launchedExternalRef.current === launchKey) {
+      return;
+    }
+    launchedExternalRef.current = launchKey;
+    void (async () => {
+      const opened = await openVideoExternally(image);
+      if (!opened) {
+        setFailedLaunch(launchKey);
+        notifications.show({
+          title: t("Roleplay.ExternalPlayerFailed.Title"),
+          message: t("Roleplay.ExternalPlayerFailed.Message"),
+          color: "red",
+        });
+      }
+    })();
+  }, [externalVideoActive, image, launchKey, t]);
 
   if (!payload.show[side]) {
     return null;
@@ -127,14 +182,14 @@ function SidePanel({
     0,
     Math.min(100, (state.remaining / Math.max(1, sidePayload.durationMs)) * 100),
   );
-  const showMedia = !!sidePayload.image && !state.mediaFailed;
+  const showMedia = !!image && !state.mediaFailed && !externalVideoActive;
 
   return (
     <Box className={classes.half}>
       {showMedia ? (
         <LocalMedia
           key={`${payload.id}-${side}`}
-          src={sidePayload.image}
+          src={image}
           alt={sidePayload.profileName}
           className={classes.media}
           videoProps={{ autoPlay: true, loop: true, playsInline: true }}
@@ -142,8 +197,13 @@ function SidePanel({
           volume={volume}
           onError={() => onMediaError(side)}
         />
-      ) : (
+      ) : externalVideoActive ? null : (
         <Box className={classes.mediaFallback} />
+      )}
+      {externalVideoActive && (
+        <Badge className={classes.externalBadge} size="sm" variant="light" color="gray">
+          {t("Roleplay.ExternalPlayerActive")}
+        </Badge>
       )}
       <Box className={classes.scrim} />
       <Box className={classes.content}>
@@ -174,7 +234,7 @@ function SidePanel({
             {payload.san}
           </Text>
 
-          {!showMedia && (
+          {!showMedia && !externalVideoActive && (
             <Text c="gray.5" size="xs" className={classes.folderHint}>
               {t("Roleplay.NoMedia")}
               {sidePayload.folder
@@ -209,6 +269,7 @@ export function IntermissionOverlay({
   onEnded: (side: GameSide, reason: IntermissionEndReason) => void;
 }) {
   const { t } = useTranslation();
+  const externalVideoPlayer = useAtomValue(intermissionExternalVideoPlayerAtom);
   const [phase, setPhase] = useState<OverlayPhase>("intro");
   const [ended, setEnded] = useState<{ white: boolean; black: boolean }>(() => ({
     white: !payload.show.white,
@@ -368,6 +429,7 @@ export function IntermissionOverlay({
         return;
       }
       if (document.visibilityState === "hidden") {
+        console.warn("[tick] window hidden, stopping metronome");
         tickerStopRef.current?.();
         tickerStopRef.current = null;
         return;
@@ -375,6 +437,7 @@ export function IntermissionOverlay({
       if (tickerStopRef.current) {
         return;
       }
+      console.warn("[tick] window visible, restarting metronome");
       tickerStopRef.current = startTickTicker({
         startPerfMs: timeline.startPerf,
         intervalMs: bpmToIntervalMs(payload.pulseBpm),
@@ -487,7 +550,13 @@ export function IntermissionOverlay({
         </ActionIcon>
         <IntermissionSoundControls
           hasVideo={(["white", "black"] as const).some(
-            (side) => payload.show[side] && isVideoFileName(payload.sides[side].image ?? ""),
+            (side) =>
+              payload.show[side] &&
+              isVideoFileName(payload.sides[side].image ?? "") &&
+              !shouldOpenIntermissionVideoExternally(
+                payload.sides[side].image,
+                externalVideoPlayer,
+              ),
           )}
         />
         <Box className={classes.halves}>
@@ -524,6 +593,7 @@ export function IntermissionOverlay({
 
 export default function IntermissionWindow({ payload }: { payload: IntermissionPayload | null }) {
   const { t } = useTranslation();
+  const externalVideoPlayer = useAtomValue(intermissionExternalVideoPlayerAtom);
   const [currentPayload, setCurrentPayload] = useState<IntermissionPayload | null>(payload);
   const [ended, setEnded] = useState<{ white: boolean; black: boolean }>(() => ({
     white: !payload?.show.white,
@@ -729,7 +799,12 @@ export default function IntermissionWindow({ payload }: { payload: IntermissionP
       <IntermissionSoundControls
         hasVideo={(["white", "black"] as const).some(
           (side) =>
-            currentPayload.show[side] && isVideoFileName(currentPayload.sides[side].image ?? ""),
+            currentPayload.show[side] &&
+            isVideoFileName(currentPayload.sides[side].image ?? "") &&
+            !shouldOpenIntermissionVideoExternally(
+              currentPayload.sides[side].image,
+              externalVideoPlayer,
+            ),
         )}
       />
       <Box className={classes.halves}>

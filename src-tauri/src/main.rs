@@ -18,6 +18,7 @@ mod pgn;
 mod progress;
 mod puzzle;
 mod sound;
+mod system_player;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -60,6 +61,7 @@ use crate::puzzle::{
     get_themes_for_puzzle,
 };
 use crate::sound::get_sound_server_port;
+use crate::system_player::open_with_system_player;
 use crate::{
     chess::get_best_moves,
     db::{
@@ -127,10 +129,14 @@ fn main() {
     // WebKitGTK 2.50 crashes its renderer after a few fullscreen intermission
     // windows on some Linux setups (DMABUF), which reloads the main webview and
     // loses the board state. Disabling the DMABUF renderer avoids the crash.
-    // Users can override by setting the variable themselves.
+    // Users can override by setting the variable themselves, or set
+    // TFC_ENABLE_DMABUF=1 to force GPU compositing (useful to test whether the
+    // crash is gone on a given machine).
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+            && std::env::var_os("TFC_ENABLE_DMABUF").is_none()
+        {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
     }
@@ -201,7 +207,8 @@ fn main() {
             resume_game_clock,
             get_progress,
             clear_progress,
-            get_sound_server_port
+            get_sound_server_port,
+            open_with_system_player
         ))
         .events(tauri_specta::collect_events!(
             BestMovesPayload,

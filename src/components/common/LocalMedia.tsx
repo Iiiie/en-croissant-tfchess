@@ -1,5 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { readFile } from "@tauri-apps/plugin-fs";
+import { readFile, stat } from "@tauri-apps/plugin-fs";
 import {
   type CSSProperties,
   type ImgHTMLAttributes,
@@ -9,6 +9,8 @@ import {
   type VideoHTMLAttributes,
 } from "react";
 import { isVideoFileName } from "@/utils/playerProfile";
+
+const MAX_BLOB_BYTES = 150 * 1024 * 1024;
 
 const MIME_TYPES: Record<string, string> = {
   png: "image/png",
@@ -119,6 +121,24 @@ export default function LocalMedia({
     }
 
     setFailed(true);
+
+    // Reading a multi-gigabyte video into memory is worse than showing the
+    // fallback, so only use the Blob path for small files.
+    try {
+      const info = await stat(src);
+      if (Number(info.size) > MAX_BLOB_BYTES) {
+        setMediaSrc(null);
+        onError?.(`${src} is too large to load`);
+        return;
+      }
+    } catch {
+      if (isVideoFileName(src)) {
+        setMediaSrc(null);
+        onError?.(src);
+        return;
+      }
+    }
+
     try {
       const bytes = await readFile(src);
       const url = URL.createObjectURL(new Blob([bytes], { type: mimeForPath(src) }));
@@ -146,7 +166,7 @@ export default function LocalMedia({
         autoPlay
         loop
         playsInline
-        preload="auto"
+        preload="metadata"
         disablePictureInPicture
         disableRemotePlayback
         {...videoProps}

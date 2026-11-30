@@ -5,10 +5,19 @@ import { platform } from "@tauri-apps/plugin-os";
 import { getDefaultStore } from "jotai";
 import { commands } from "@/bindings/generated";
 import { soundCollectionAtom, soundVolumeAtom } from "@/state/atoms";
+import { getTickSoundBytes, getTickSoundDataUrl } from "@/utils/tickSound";
 
 const POOL_SIZE = 5;
 const audioPool = Array.from({ length: POOL_SIZE }, () => new Audio());
 let poolIndex = 0;
+
+// Dedicated pool for the intermission metronome. Created at module load (like
+// the move-sound pool) and reused with `src` reassigned per beat, which is the
+// mechanism that is known to work in this WebKit build.
+const TICK_POOL_SIZE = 5;
+const tickAudioPool = Array.from({ length: TICK_POOL_SIZE }, () => new Audio());
+let tickPoolIndex = 0;
+const TICK_RESOLUTION_MS = 20;
 
 let soundServerPort: number | null = null;
 const soundUrlCache = new Map<string, string>();
@@ -105,7 +114,6 @@ export function playSound(capture: boolean, check: boolean) {
  * ------------------------------------------------------------------------- */
 
 const TICK_TYPE = "Move";
-const TICK_POOL_SIZE = 4;
 
 let tickAudioContext: AudioContext | null = null;
 let tickUnlockInstalled = false;
@@ -215,7 +223,8 @@ async function loadTickBuffer(collection: string): Promise<AudioBuffer | null> {
         if (!context) {
             return null;
         }
-        const bytes = await loadSoundBytes(collection, TICK_TYPE);
+        const bytes =
+            getTickSoundBytes(collection) ?? (await loadSoundBytes(collection, TICK_TYPE));
         if (!bytes) {
             return null;
         }
@@ -245,6 +254,9 @@ export async function prepareTick(): Promise<boolean> {
         }
     }
     const buffer = await loadTickBuffer(collection);
+    if (!buffer) {
+        console.warn(`[tick] failed to load tick buffer for collection "${collection}"`);
+    }
     return Boolean(context && buffer);
 }
 
@@ -278,8 +290,6 @@ export function startTickTicker(args: {
     let scheduleTimer: ReturnType<typeof setInterval> | null = null;
     let elementTimer: ReturnType<typeof setTimeout> | null = null;
     let maxTimer: ReturnType<typeof setTimeout> | null = null;
-    let elementPool: HTMLAudioElement[] | null = null;
-    let elementIndex = 0;
     const sources = new Set<AudioBufferSourceNode>();
 
     const beatPerfMs = (beat: number) => anchorPerfMs + beat * intervalMs;
@@ -287,6 +297,17 @@ export function startTickTicker(args: {
     const getVolume = () => {
         const value = store.get(soundVolumeAtom);
         return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
+    };
+
+    let beats = 0;
+    let bufferLoaded = false;
+    let usingElements = false;
+    const emitDebug = () => {
+        if (beats === 1 || beats % 10 === 0) {
+            console.warn(
+                `[tick] ctx=${audioContext?.state ?? "none"} buf=${bufferLoaded ? 1 : 0} path=${usingElements ? "element" : "audio"} beats=${beats}`,
+            );
+        }
     };
 
     const stop = () => {
@@ -319,15 +340,12 @@ export function startTickTicker(args: {
             }
         }
         sources.clear();
-        if (elementPool) {
-            for (const player of elementPool) {
-                try {
-                    player.pause();
-                } catch {
-                    // Ignore elements that failed to load.
-                }
+        for (const player of tickAudioPool) {
+            try {
+                player.pause();
+            } catch {
+                // Ignore elements that failed to load.
             }
-            elementPool = null;
         }
     };
 
@@ -337,44 +355,56 @@ export function startTickTicker(args: {
     }
 
     const playAudioBeat = (context: AudioContext, buffer: AudioBuffer, when: number) => {
-        const source = context.createBufferSource();
-        source.buffer = buffer;
-        const gain = context.createGain();
-        gain.gain.value = getVolume();
-        source.connect(gain).connect(context.destination);
-        sources.add(source);
-        source.onended = () => {
-            sources.delete(source);
-            try {
-                source.disconnect();
-            } catch {
-                // Already disconnected.
-            }
-            try {
-                gain.disconnect();
-            } catch {
-                // Already disconnected.
-            }
-        };
         try {
+            const source = context.createBufferSource();
+            source.buffer = buffer;
+            const gain = context.createGain();
+            gain.gain.value = getVolume();
+            source.connect(gain);
+            gain.connect(context.destination);
             source.start(when);
-        } catch {
-            sources.delete(source);
-            try {
-                source.disconnect();
-            } catch {
-                // Already disconnected.
-            }
-            try {
-                gain.disconnect();
-            } catch {
-                // Already disconnected.
-            }
+            sources.add(source);
+            source.onended = () => {
+                sources.delete(source);
+                try {
+                    source.disconnect();
+                } catch {
+                    // Already disconnected.
+                }
+                try {
+                    gain.disconnect();
+                } catch {
+                    // Already disconnected.
+                }
+            };
+            beats += 1;
+            emitDebug();
+        } catch (error) {
+            console.warn("[tick] beat failed", {
+                when,
+                duration: buffer.duration,
+                length: buffer.length,
+                sampleRate: context.sampleRate,
+                currentTime: context.currentTime,
+                state: context.state,
+                volume: getVolume(),
+                error: String(error),
+            });
         }
     };
 
     const scheduleAudio = (context: AudioContext, buffer: AudioBuffer) => {
-        const LOOKAHEAD_MS = 150;
+        usingElements = false;
+        bufferLoaded = true;
+        emitDebug();
+        console.warn("[tick] web audio scheduler", {
+            state: context.state,
+            sampleRate: context.sampleRate,
+            duration: buffer.duration,
+            length: buffer.length,
+            volume: getVolume(),
+        });
+        const LOOKAHEAD_MS = 300;
         const run = () => {
             if (stopped || context.state !== "running") {
                 return;
@@ -400,59 +430,66 @@ export function startTickTicker(args: {
         scheduleTimer = setInterval(run, 25);
     };
 
-    const scheduleElement = async () => {
+    const scheduleElement = async (): Promise<boolean> => {
         if (stopped) {
-            return;
+            return false;
         }
+        usingElements = true;
+        bufferLoaded = false;
+        emitDebug();
+        // Prefer the sound-server URL used by the (working) move sounds; the
+        // embedded data URL is only a fallback.
+        let url: string | null = null;
         try {
-            const url = await resolveSoundUrl(collection, TICK_TYPE);
-            elementPool = Array.from({ length: TICK_POOL_SIZE }, () => {
-                const player = new Audio(url);
-                player.preload = "auto";
-                player.volume = getVolume();
-                player.load();
-                return player;
-            });
+            url = await resolveSoundUrl(collection, TICK_TYPE);
         } catch {
-            elementPool = null;
+            url = null;
         }
-        if (stopped || !elementPool || elementPool.length === 0) {
-            return;
+        if (!url) {
+            url = getTickSoundDataUrl(collection);
         }
+        if (stopped || !url) {
+            return false;
+        }
+        const tickUrl = url;
 
-        const arm = () => {
+        // A setInterval anchored to the intermission anchor avoids the
+        // "late timer -> skip -> catch-up burst" behaviour of a setTimeout
+        // chain: it plays at most one beat per tick and resyncs if the thread
+        // was blocked.
+        const tick = () => {
             if (stopped) {
                 return;
             }
             const nowPerf = performance.now();
-            while (beatPerfMs(nextBeat) < nowPerf - 30) {
-                nextBeat += 1;
+            if (beatPerfMs(nextBeat) > nowPerf) {
+                return;
             }
-            const delay = Math.max(0, beatPerfMs(nextBeat) - nowPerf);
-            elementTimer = setTimeout(() => {
-                if (stopped) {
-                    return;
-                }
-                const pool = elementPool;
-                if (pool && pool.length > 0) {
-                    const player = pool[elementIndex % pool.length];
-                    elementIndex += 1;
-                    try {
-                        player.currentTime = 0;
-                        player.volume = getVolume();
-                        void player.play().catch(() => undefined);
-                    } catch {
-                        // Element may not be ready yet.
-                    }
-                }
-                nextBeat += 1;
-                arm();
-            }, delay);
+            const player = tickAudioPool[tickPoolIndex];
+            tickPoolIndex = (tickPoolIndex + 1) % TICK_POOL_SIZE;
+            player.src = tickUrl;
+            player.volume = getVolume();
+            void player.play().catch(() => undefined);
+            beats += 1;
+            emitDebug();
+            nextBeat += 1;
+            if (beatPerfMs(nextBeat) < nowPerf - intervalMs) {
+                nextBeat = Math.max(nextBeat, Math.ceil((nowPerf - anchorPerfMs) / intervalMs));
+            }
         };
-        arm();
+        scheduleTimer = setInterval(tick, TICK_RESOLUTION_MS);
+        return true;
     };
 
     void (async () => {
+        // Prefer the media-element pool: it is the same mechanism as the move
+        // sounds and uses the normal output route. Web Audio is only a fallback
+        // because its sink can be mis-routed in this WebKit build.
+        const elementStarted = await scheduleElement();
+        if (stopped || elementStarted) {
+            return;
+        }
+
         const buffer = await loadTickBuffer(collection);
         if (stopped) {
             return;
@@ -462,7 +499,7 @@ export function startTickTicker(args: {
                 try {
                     await audioContext.resume();
                 } catch {
-                    // Needs a user gesture; fall back to media elements.
+                    // Needs a user gesture.
                 }
             }
             if (stopped) {
@@ -473,7 +510,10 @@ export function startTickTicker(args: {
                 return;
             }
         }
-        await scheduleElement();
+        console.warn("[tick] both element and Web Audio paths failed", {
+            context: audioContext?.state,
+            buffer: Boolean(buffer),
+        });
     })();
 
     return stop;

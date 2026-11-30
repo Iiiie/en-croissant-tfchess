@@ -13,6 +13,7 @@ import {
     getProfileImagesDir,
     type ImageCategory,
     isOutcomeCategory,
+    isVideoFileName,
     listImagesInDir,
     listSubdirectories,
     type PieceRole,
@@ -103,6 +104,17 @@ export function shouldPlaySideIntermission(
     const sideDiff = getSideMaterialDifference(trigger, side);
     const safeThreshold = Math.max(0, threshold);
     return trigger.outcome[side] === "WIN" ? sideDiff >= safeThreshold : sideDiff <= -safeThreshold;
+}
+
+/**
+ * The system video player can only open local files, so remote URLs stay in the
+ * built-in player. Images are never handed off to the operating system.
+ */
+export function shouldOpenIntermissionVideoExternally(
+    image: string | null | undefined,
+    enabled: boolean,
+): boolean {
+    return enabled && !!image && isVideoFileName(image) && !image.startsWith("http");
 }
 
 export type DifferenceRange = {

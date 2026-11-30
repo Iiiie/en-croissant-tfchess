@@ -44,6 +44,7 @@ import {
   forcedEnPassantAtom,
   gameNarrativeModeAtom,
   intermissionDisplayAtom,
+  intermissionExternalVideoPlayerAtom,
   materialDisplayAtom,
   moveHighlightAtom,
   moveInputAtom,
@@ -258,6 +259,9 @@ export default function Page() {
   const [winIntermissions, setWinIntermissions] = useAtom(roleplayWinIntermissionsAtom);
   const [narrativeMode, setNarrativeMode] = useAtom(gameNarrativeModeAtom);
   const [intermissionDisplay, setIntermissionDisplay] = useAtom(intermissionDisplayAtom);
+  const [externalVideoPlayer, setExternalVideoPlayer] = useAtom(
+    intermissionExternalVideoPlayerAtom,
+  );
   const [materialThreshold, setMaterialThreshold] = useAtom(roleplayIntermissionThresholdAtom);
   const [materialDurationMultiplier, setMaterialDurationMultiplier] = useAtom(
     roleplayMaterialDurationMultiplierAtom,
@@ -825,6 +829,19 @@ export default function Page() {
         ),
       },
       {
+        id: "roleplay-external-video-player",
+        category: "roleplay",
+        title: t("Settings.Roleplay.ExternalVideoPlayer"),
+        description: t("Settings.Roleplay.ExternalVideoPlayer.Desc"),
+        keywords: ["roleplay", "intermission", "video", "player", "external", "system"],
+        render: () => (
+          <Switch
+            checked={externalVideoPlayer}
+            onChange={(event) => setExternalVideoPlayer(event.currentTarget.checked)}
+          />
+        ),
+      },
+      {
         id: "roleplay-duration",
         category: "roleplay",
         title: t("Settings.Roleplay.Duration"),
@@ -973,6 +990,7 @@ export default function Page() {
       winIntermissions,
       narrativeMode,
       intermissionDisplay,
+      externalVideoPlayer,
       materialThreshold,
       materialDurationMultiplier,
       setMoveNotationType,
@@ -990,6 +1008,7 @@ export default function Page() {
       setWinIntermissions,
       setNarrativeMode,
       setIntermissionDisplay,
+      setExternalVideoPlayer,
       setMaterialThreshold,
       setMaterialDurationMultiplier,
       setShowCoordinates,

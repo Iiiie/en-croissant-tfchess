@@ -29,6 +29,7 @@ import {
     pickNearestDifferenceMessages,
     resolveIntermissionDuration,
     selectBestMessageCandidate,
+    shouldOpenIntermissionVideoExternally,
     shouldPlaySideIntermission,
 } from "../roleplay";
 
@@ -515,5 +516,29 @@ describe("history", () => {
 
         expect(record.rated).toBe(false);
         expect(entry.eloAfter).toBe(1500);
+    });
+});
+
+describe("external intermission video player", () => {
+    test("opens local video files when the setting is enabled", () => {
+        expect(shouldOpenIntermissionVideoExternally("/profiles/a/clip.mp4", true)).toBe(true);
+        expect(shouldOpenIntermissionVideoExternally("/profiles/a/clip.webm", true)).toBe(true);
+        expect(shouldOpenIntermissionVideoExternally("/profiles/a/clip.mov", true)).toBe(true);
+    });
+
+    test("never opens images, remote urls, or missing media", () => {
+        expect(shouldOpenIntermissionVideoExternally("/profiles/a/photo.png", true)).toBe(false);
+        expect(shouldOpenIntermissionVideoExternally("https://example.com/clip.mp4", true)).toBe(
+            false,
+        );
+        expect(shouldOpenIntermissionVideoExternally("http://example.com/clip.mp4", true)).toBe(
+            false,
+        );
+        expect(shouldOpenIntermissionVideoExternally(null, true)).toBe(false);
+        expect(shouldOpenIntermissionVideoExternally(undefined, true)).toBe(false);
+    });
+
+    test("stays off while the setting is disabled", () => {
+        expect(shouldOpenIntermissionVideoExternally("/profiles/a/clip.mp4", false)).toBe(false);
     });
 });

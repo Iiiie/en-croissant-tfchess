@@ -8,3 +8,177 @@ Tfchess is supposed to be chess program that supports roleplay based around tran
 
 -each player profile should have a "Vulnerability" stat which multiples how long the intermissions are. If one player's intermission ends before the other, they can watch the board and think while the timer is paused
 
+=====================================================================
+EXTERNAL INTERMISSION VIDEO PLAYER - SETTINGS TOGGLE
+=====================================================================
+
+Problem
+  Built-in intermission videos are played with an inline HTML <video> element
+  (src/components/common/LocalMedia.tsx). On Linux/WebKit the app runs with
+  WEBKIT_DISABLE_DMABUF_RENDERER=1, so GPU compositing is off and heavy or
+  high-resolution files can stutter because decoding is CPU-bound.
+
+Feature
+  New toggle in Settings -> Roleplay: "Use system video player"
+  (Settings.Roleplay.ExternalVideoPlayer). When enabled, any intermission side
+  whose media is a local video file is handed to the operating system's default
+  video player via the Tauri opener plugin (openPath). The intermission screen
+  itself stays black, while the countdown, pulse, tick metronome, close/end
+  buttons and profile text all keep running exactly as before.
+
+Approach
+  - The decision is made in one pure helper,
+    shouldOpenIntermissionVideoExternally(image, enabled), in
+    src/utils/roleplay.ts. It returns true only when the setting is on, the
+    side has media, the file extension is a known video type
+    (isVideoFileName), and the path is local (not http/https). Remote URLs and
+    images keep using the built-in player.
+  - The shared SidePanel component in
+    src/components/roleplay/IntermissionWindow.tsx consumes the helper. Both
+    intermission surfaces use that same SidePanel: the inline
+    IntermissionOverlay in the main window (the one used in games) and the
+    fullscreen IntermissionWindow webview (currently unused but kept
+    compiling). Changing SidePanel therefore covers both.
+  - For an external side, SidePanel renders no media element at all, so the
+    half keeps its plain black background (#000), and it suppresses the
+    "No media found" hint. A ref-guarded effect calls openPath once per
+    payload id and side, so re-renders and phase changes never open a second
+    player window. If openPath rejects (no handler, missing file, permission
+    problem), the panel falls back to the built-in <video> player.
+  - The speaker/volume controls only affect the in-app <video> element, so the
+    hasVideo check in both intermission roots now excludes sides that are being
+    played externally.
+
+App architecture touched
+  - src/state/atoms.ts
+      intermissionExternalVideoPlayerAtom = atomWithStorage<boolean>(
+        "intermission-external-video-player", false). Default false keeps the
+        old built-in behavior. Persisted in localStorage like the other
+        roleplay/intermission settings, so the intermission webview reads the
+        same value.
+  - src/utils/roleplay.ts
+      Pure helper above; no Tauri or React imports needed.
+  - src/components/roleplay/IntermissionWindow.tsx
+      SidePanel external playback + fallback; hasVideo filtering in
+      IntermissionOverlay and IntermissionWindow.
+  - src/components/settings/SettingsPage.tsx
+      New roleplay setting row wired to the atom.
+  - src/translation/*.json
+      Settings.Roleplay.ExternalVideoPlayer and .Desc added to en-US (English)
+      and the other locales (empty, filled by translators).
+  - src-tauri/capabilities/intermission.json
+      Added opener:default and opener:allow-open-path with path "**" so
+      intermission-* webviews may launch the system player. The main window
+      capability already had opener permissions for the inline overlay.
+  - src/utils/tests/roleplay.test.ts
+      Unit tests for the helper (local videos, images, remote URLs, missing
+      media, setting off).
+
+Behavior notes / limitations
+  - Each shown side is handled independently: if both players have a video,
+    both open in the system player. A photo side still shows the photo in-app.
+  - The external player is a separate OS window; the app cannot control its
+    playback, looping, volume or closing. The intermission countdown remains
+    the source of truth for when the break ends.
+  - Only local video files are handed off. http(s) URLs stay in the built-in
+    player because openPath is for filesystem paths.
+  - If the system player cannot be opened, the built-in player is used as a
+    fallback instead of showing a silently black break.
+
+=====================================================================
+EXTERNAL PLAYER RELIABILITY + INTERNAL PLAYBACK HARDENING
+=====================================================================
+
+Diagnosis (from the real media on this machine)
+  - Intermission clips are H.264 High 1080p at 21-23 Mbps; the largest is an
+    8-minute, 1.27 GB file. Software decode itself is fast (ffmpeg decodes the
+    21 Mbps clip at ~200 fps), so decode is not the bottleneck.
+  - The app's internal player is WebKitGTK. src-tauri/src/main.rs sets
+    WEBKIT_DISABLE_DMABUF_RENDERER=1 to avoid a DMABUF renderer crash, which
+    forces software compositing. That is the main reason the internal player
+    renders ~10 fps while Haruna (mpv) and Firefox/Chrome (hardware decode +
+    GPU compositing) play the same file smoothly.
+  - The first external implementation used openPath from tauri-plugin-opener.
+    On this machine that API can fail (the older "Open logs" action logged
+    "Permission denied (os error 13)"), and the code silently fell back to the
+    internal player, so a failed launch looked like the setting did nothing.
+
+Reliable external launch
+  - New Tauri command open_with_system_player(path) in
+    src-tauri/src/system_player.rs. It tries the common launchers directly
+    (Linux: xdg-open, gio open, kde-open6/5; macOS: open; Windows: cmd /C
+    start), spawns them detached with stdio null, reaps them on a waiter
+    thread, logs the launcher that accepted the file, and returns a boolean.
+  - Registered with specta in main.rs and exposed as
+    commands.openWithSystemPlayer in src/bindings/generated.ts.
+  - SidePanel first tries the native command, then openPath, then falls back
+    to the internal <video>. A failed launch now shows a Mantine notification
+    instead of being silent.
+  - While an external video is active, a small "Playing in external player"
+    badge is shown on the otherwise black media area so the active mode is
+    obvious.
+
+Internal player hardening (src/components/common/LocalMedia.tsx)
+  - preload changed from "auto" to "metadata" so WebKit does not buffer a
+    multi-gigabyte file.
+  - The Blob fallback (used when the asset protocol URL fails) now stats the
+    file first and refuses files above 150 MB; for videos where the size
+    cannot be read it skips the Blob path. Reading a 1.3 GB file into memory
+    was worse than showing the fallback.
+  - fs:allow-stat was added to the main and intermission capabilities for the
+    size check.
+
+Compositing experiment
+  - main.rs now also honours TFC_ENABLE_DMABUF=1: when set, the app does not
+    force WEBKIT_DISABLE_DMABUF_RENDERER, so GPU compositing can be tested on
+    a machine where the old crash no longer reproduces.
+
+Tick robustness (src/utils/sound.ts)
+  - Web Audio lookahead increased from 150 ms to 300 ms so short main-thread
+    jank does not drop beats.
+  - prepareTick logs a warning when the tick buffer fails to load, and
+    startTickTicker logs when it falls back to media elements.
+
+Media recommendations for this machine
+  - Keep H.264 (best WebKitGTK/broad hardware-decode support); lower the
+    resolution (720p or 480p) and bitrate (CRF 23-26 / ~3-6 Mbps), use
+    yuv420p + faststart, and trim clips to the part actually shown. Resolution
+    matters most because the internal path composites in software.
+
+Tick sound fix (metronome was completely silent)
+  - Root causes:
+      * The Web Audio tick buffer was loaded through resolveResource +
+        readFile. The main-window capability did not include core:path, so
+        resolveResource was denied; the fetch fallback then depended on the
+        local sound server / a network fetch.
+      * When the AudioContext was suspended, the media-element fallback also
+        depended on that same sound-server URL.
+  - Fix:
+      * src/utils/tickSound.ts embeds the Move.mp3 tick for every sound
+        collection as base64 (generated by scripts/generate-tick-sound.mjs).
+        The metronome no longer depends on resource resolution, the sound
+        server or a network fetch.
+      * loadTickBuffer decodes the embedded bytes first; scheduleElement uses
+        the embedded data URL first.
+      * main.json now includes core:path:default so resolveResource works for
+        the rest of the app.
+  - The Web Audio lookahead remains 300 ms and the beat anchor is unchanged.
+
+Tick playback path (follow-up)
+  - Web Audio was verified to schedule correctly (ctx=running, buf=1, beats
+    climbing) but produced no audible output: the mixer showed activity while
+    the sound only became audible after switching the OS output device/codec.
+    That is a Web Audio sink routing problem in this WebKitGTK build, not a
+    scheduler problem.
+  - The tick therefore PREFERS the media-element path used by the working move
+    sounds: a dedicated module-level Audio pool with `src` reassigned per beat
+    and the sound-server URL (embedded data URL only as a fallback). Web Audio
+    is kept only as a fallback.
+  - Even-rhythm scheduler: a setInterval (20 ms) anchored to the intermission
+    anchor plays at most one beat per tick when due, then advances. If the
+    thread was blocked it resyncs to the next future beat instead of bursting,
+    so the old setTimeout chain's "late -> skip -> catch-up" behaviour is gone.
+  - Remaining temporary console diagnostics: "[tick] web audio scheduler",
+    "[tick] beat failed", "[tick] window hidden/visible", and a throttled
+    "[tick] ctx=... beats=..." line. Remove once the tick is verified.
+

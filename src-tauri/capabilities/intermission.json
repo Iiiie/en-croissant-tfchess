@@ -15,7 +15,17 @@
         "core:window:allow-is-minimized",
         "fs:default",
         "fs:allow-read-file",
+        "fs:allow-stat",
         "fs:scope-home-recursive",
+        "opener:default",
+        {
+            "identifier": "opener:allow-open-path",
+            "allow": [
+                {
+                    "path": "**"
+                }
+            ]
+        },
         {
             "identifier": "fs:scope-appdata-recursive",
             "allow": [

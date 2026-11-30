@@ -504,6 +504,22 @@ async getSoundServerPort() : Promise<Result<number, string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+/**
+ * Opens `path` with the system's default application.
+ * 
+ * This is a small, dependency-free alternative to `tauri-plugin-opener`,
+ * whose `open` crate launcher chain is unreliable on some Linux desktops
+ * (it can fail with a bare `Permission denied`). We try the common launchers
+ * directly and report whether one accepted the file.
+ */
+async openWithSystemPlayer(path: string) : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("open_with_system_player", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
