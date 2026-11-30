@@ -146,6 +146,28 @@
   color: #fff;
 }
 
+.soundControls {
+  position: absolute;
+  top: 1rem;
+  right: 4.5rem;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.6rem;
+  border-radius: 9999px;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+}
+
+.soundControls :global(.mantine-Slider-track) {
+  background: rgba(255, 255, 255, 0.25);
+}
+
+.soundControls :global(.mantine-Slider-thumb) {
+  border-color: #fff;
+}
+
 @keyframes dotPulse {
   0%,
   100% {

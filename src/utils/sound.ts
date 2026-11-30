@@ -261,6 +261,8 @@ export function startTickTicker(args: {
     startPerfMs: number;
     intervalMs: number;
     leadMs?: number;
+    /** Hard upper bound; guards against a ticker leaking after unmount. */
+    maxDurationMs?: number;
 }): TickTickerStop {
     const store = getDefaultStore();
     const collection = store.get(soundCollectionAtom);
@@ -275,6 +277,7 @@ export function startTickTicker(args: {
     let nextBeat = 0;
     let scheduleTimer: ReturnType<typeof setInterval> | null = null;
     let elementTimer: ReturnType<typeof setTimeout> | null = null;
+    let maxTimer: ReturnType<typeof setTimeout> | null = null;
     let elementPool: HTMLAudioElement[] | null = null;
     let elementIndex = 0;
     const sources = new Set<AudioBufferSourceNode>();
@@ -298,6 +301,10 @@ export function startTickTicker(args: {
         if (elementTimer) {
             clearTimeout(elementTimer);
             elementTimer = null;
+        }
+        if (maxTimer) {
+            clearTimeout(maxTimer);
+            maxTimer = null;
         }
         for (const source of sources) {
             try {
@@ -323,6 +330,11 @@ export function startTickTicker(args: {
             elementPool = null;
         }
     };
+
+    if (Number.isFinite(args.maxDurationMs) && (args.maxDurationMs ?? 0) > 0) {
+        // Never let a leaked ticker outlive the intermission it belongs to.
+        maxTimer = setTimeout(stop, (args.maxDurationMs ?? 0) + 250);
+    }
 
     const playAudioBeat = (context: AudioContext, buffer: AudioBuffer, when: number) => {
         const source = context.createBufferSource();

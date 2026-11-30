@@ -292,6 +292,18 @@ export const roleplayMaterialDurationMultiplierAtom = atomWithStorage<number>(
     undefined,
     { getOnInit: true },
 );
+export const intermissionSoundEnabledAtom = atomWithStorage<boolean>(
+    "intermission-sound-enabled",
+    false,
+    undefined,
+    { getOnInit: true },
+);
+export const intermissionVolumeAtom = atomWithStorage<number>(
+    "intermission-volume",
+    0.7,
+    undefined,
+    { getOnInit: true },
+);
 export const gameNarrativeModeAtom = atomWithStorage<boolean>("game-narrative-mode", true);
 
 // Settings

@@ -4,6 +4,7 @@ import {
   type CSSProperties,
   type ImgHTMLAttributes,
   useEffect,
+  useRef,
   useState,
   type VideoHTMLAttributes,
 } from "react";
@@ -37,6 +38,8 @@ export default function LocalMedia({
   style,
   videoProps,
   imageProps,
+  muted = true,
+  volume = 1,
   onError,
   onLoad,
 }: {
@@ -46,9 +49,13 @@ export default function LocalMedia({
   style?: CSSProperties;
   videoProps?: VideoHTMLAttributes<HTMLVideoElement>;
   imageProps?: ImgHTMLAttributes<HTMLImageElement>;
+  /** Videos autoplay muted by default; the intermission controls can unmute. */
+  muted?: boolean;
+  volume?: number;
   onError?: (message: string) => void;
   onLoad?: () => void;
 }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
   const [mediaSrc, setMediaSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
@@ -95,6 +102,13 @@ export default function LocalMedia({
     };
   }, [blobUrl]);
 
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = muted;
+    video.volume = Math.min(1, Math.max(0, volume));
+  }, [muted, volume, mediaSrc]);
+
   const handleError = async () => {
     if (!src) {
       return;
@@ -128,14 +142,18 @@ export default function LocalMedia({
   if (isVideoFileName(src ?? "")) {
     return (
       <video
+        ref={videoRef}
         autoPlay
         loop
-        muted
         playsInline
+        preload="auto"
+        disablePictureInPicture
+        disableRemotePlayback
         {...videoProps}
         src={mediaSrc}
         className={className}
         style={style}
+        muted={muted}
         onError={() => void handleError()}
         onLoadedData={onLoad}
       />

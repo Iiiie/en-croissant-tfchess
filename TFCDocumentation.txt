@@ -1,0 +1,508 @@
+TFCDOCUMENTATION.TXT
+====================
+
+Project : en-croissant (fork/working tree "en-croissant-tfchess")
+Path    : /home/qq/VSprojects/tfchess/en-croissant-tfchess
+Purpose : internal documentation for future developers / AI agents.
+
+This file describes what the application is trying to achieve, how the
+roleplay layer works, what data lives where, how the intermission engine
+behaves, which problems were hit during development and how they were solved,
+and what the known limitations are. It reflects the code as it stands plus
+the owner's stated goals.
+
+=====================================================================
+1. WHAT THE APP IS TRYING TO ACHIEVE
+=====================================================================
+
+The base is en-croissant: an open-source, local-first chess toolkit built with
+Tauri 2 (Rust) + React/Mantine/Jotai. It already supports playing against local
+UCI engines (Stockfish, Lc0, Maia, ...), opening books, databases (DuckDB/AIX),
+local PGN files, puzzles, sounds, etc.
+
+Owner's goal for this tree:
+
+  "Use en croissant as a robust basis for locally playing chess against AI
+   but with added roleplaying features."
+
+Added locally-player-profile roleplay:
+
+  * Profiles are characters: skill level (Elo/K), vulnerability, backstory /
+    notes, avatar, preferences. Profiles track their games against each other.
+  * The profile data is meant to be edited, wiped or changed by hand - the
+    roleplay matters more than the app's bookkeeping.
+  * Intermissions give the player time to react to consequences of winning or
+    losing without the clock running out. The intermission system is generic and
+    meant to juggle many kinds of consequences (typically "losing transforms
+    you", but not limited to that).
+  * Intermissions are first-class media players: curated images/videos from
+    user-managed folders, plus messages.
+  * Because events are often copied into writing/AI apps, move records must be
+    selectable/copyable and formatted so an AI/model can understand what
+    happened on the board (PGN/history).
+
+Primary platform: Kubuntu/Linux with WebKitGTK 2.50.x. Several fixes below are
+Linux/WebKit-specific.
+
+=====================================================================
+2. CORE CONCEPTS
+=====================================================================
+
+2.1 PLAYER PROFILE
+-----------------
+Defined in src/utils/playerProfile.ts (playerProfileSchema). Fields:
+  id            UUID (crypto.randomUUID)
+  name          free text
+  kind          "human" | "engine"
+  engineId / engineSettings / go   engine link for engine-kind profiles
+  elo           rating, default 1500
+  k             Elo K-factor, default 32
+  vulnerability intermission duration multiplier, 0..100, default 1
+                (0 -> minimum 1 s, 1 -> normal, 100 -> 100x)
+  notes         free-text backstory/preferences (editable by hand too)
+  avatar        optional image path
+  archetypeIds  which shared archetype folders this profile pulls media from
+  stats         { games, wins, losses, draws }
+  createdAt / updatedAt
+
+Profiles live in <playersDir>/players.json and <playersDir>/<id>/.
+Parsing is tolerant zod, players.json is plain JSON, and everything is meant
+to be hand-editable.
+
+2.2 ARCHETYPES (shared media folders)
+------------------------------------
+A profile pulls media/messages from its own folder PLUS any ticked archetypes.
+Archetypes are shared "character/folder packs":
+  id "default" -> <playersDir>/default      (also used by guests)
+  others       -> <playersDir>/archetypes/<uuid>
+archetypes.json lists them. The Players page has an "Archetypes" button that
+opens ArchetypesModal: add, rename, delete, copy folder path. The default
+cannot be deleted. Deleting removes the folder and strips it from profiles.
+Guest players always pull from the default archetype.
+
+2.3 INTERMISSION
+----------------
+Triggered automatically by a capture or check (checkmate excluded).
+
+Outcome is decided by the triggering move, not by who is ahead overall:
+  * mover side    -> WIN
+  * opponent side -> LOSS
+
+Material difference after the move (white material - black material) is read
+with getMaterialDiff(). Per side:
+  * WIN side:  directional difference = max(0, side material lead)
+  * LOSS side: directional difference = max(0, side material deficit)
+
+Threshold (Settings -> Roleplay -> Intermission material threshold, 0-103,
+default 0) is applied per side and uses the signed material position:
+  * WIN side:  lead   >= threshold
+  * LOSS side: deficit >= threshold
+With threshold 0 a LOSS side that is still ahead (+8) does NOT trigger; 0
+allows tied material. If neither side passes, the backend clock is resumed and
+no intermission window opens.
+
+Duration:
+  base duration x severity x materialDurationMultiplier
+Vulnerability only scales the LOSS side (WIN uses 1x).
+materialDurationMultiplier = max(0, 1 + (moverDiff x setting) / 2)
+where moverDiff is the triggering mover's signed material difference and
+"setting" is the material-difference duration multiplier (default 0x = no
+change). Being behind as the mover shortens the intermission.
+
+Fresh-install defaults: display Player 1 only and win intermissions off, so by
+default only Player 1's LOSS intermissions play. Both controls remain available.
+
+Media and messages are source-paired: a profile message pairs with profile
+images, and an archetype message pairs only with that archetype's images.
+Sources are the profile plus its ticked archetypes; see 2.4 for the order and
+selection rules.
+
+One or both sides can be shown, each with its own image/video/message and
+countdown. Media/message categories are WIN / LOSS / default (legacy keys
+took/lost/check/checked are still read as per-source fallbacks).
+
+Timing / synchronization model (see src/utils/intermissionTiming.ts):
+  * A random BPM is chosen per intermission between Settings -> Roleplay ->
+    Pulse Min / Pulse Max (defaults 90-120). It is normalized to an integer
+    in [1, 600]; non-finite/junk values fall back to 90, decimals round.
+  * Phases: intro (1 s) -> fade-in (3 s) -> main -> out (3 s fade).
+  * In "main", one monotonic performance.now() anchor drives everything:
+      - countdown: requestAnimationFrame loop; text/progress change only
+        when the displayed tenth-of-a-second cell changes;
+      - dot pulse: CSS animation starts at the same anchor; keyframes peak
+        at 0% so the visual beat IS the tick; phase-gated so it does not run
+        during intro/fade;
+      - tick sound: the move sound is preloaded and decoded once via Web
+        Audio and scheduled ~150 ms ahead on the audio clock, with an
+        HTMLAudioElement fallback if Web Audio is unavailable/suspended;
+      - if the window is hidden/minimized the metronome stops, then restarts
+        from the same beat anchor when visible again; a hard max-duration timer
+        guarantees a leaked ticker cannot outlive the intermission.
+  * Each shown side has its own absolute deadline at duration after "main";
+    on timeout the side ends with reason "timeout". The clock stays paused
+    until all shown sides ended, then the parent finishes the intermission
+    and resumes it. Timing never depends on rendering or audio success.
+
+2.4 MEDIA / MESSAGE FOLDERS
+--------------------------
+Every player/archetype folder contains:
+  images/WIN/   images/LOSS/   images/default/
+    optional subfolders under WIN/ and LOSS/ for tiers:
+      difference ranges ("1-11", "5", "12+"),
+      piece names (pawn, knight, bishop, rook, queen),
+      "check"
+  messages.json  WIN/LOSS message lists keyed by directional material difference
+  README.txt     human-readable explanation
+  history.json   (players only) past games
+Supported media: png jpg jpeg webp gif avif bmp svg, webm mp4 m4v mov ogv.
+
+Videos autoplay muted (browser autoplay policy). The intermission overlay has
+a speaker toggle and a volume slider; enabling sound unmutes the videos. Video
+elements use preload="auto" and disable picture-in-picture/remote playback to
+keep fullscreen decoding as light as possible.
+
+2.5 GAME RECORD / CHAT
+---------------------
+GameRecord: snapshots of both players (profileId/name/kind/elo/k/vulnerability/
+time control), narrative flag, rated flag, player1Side. ChatDrawer stores
+ChatMessages (player/system) per ply, including system lines for intermissions.
+At game end the backend result + PGN + chat + intermission log are appended to
+each involved profile's history.json via buildHistoryEntry(), and Elo/stats are
+updated.
+
+=====================================================================
+3. DATA LAYOUT
+=====================================================================
+
+Default players directory (configurable in Settings -> Directories):
+  ~/.local/share/org.encroissant.app/players/
+
+Players root:
+  players.json            profile list
+  archetypes.json         archetype list (default + created ones)
+  README.md               generated overview: profiles, their archetypes,
+                          archetype folders and folder structure
+
+Player folder <playersDir>/<profileId>/:
+  images/WIN|LOSS|default/[tier]/[role/]
+  messages.json           { "//": example, "WIN": {...}, "LOSS": {...} }
+  history.json            array of ProfileGameRecord
+  README.txt              explains the folder
+
+Archetype folder <playersDir>/default/ and <playersDir>/archetypes/<id>/:
+  same structure as a player folder but no history.json.
+  (Legacy took/lost/check/checked subfolders are still read when present.)
+
+Messages file format:
+  {
+    "//": { example tiered WIN/LOSS list, ignored by the app },
+    "WIN": { "0": ["..."], "5": ["..."], "12": ["..."] },
+    "LOSS": { "0": ["..."], "9": ["..."] },
+    // optional legacy per-source fallbacks:
+    // took, lost, check, checked, default
+  }
+Keys are exact numeric difference strings (0..103). Range names such as
+"1-11" apply only to image-folder subfolders, not message keys. Templates
+support {piece}, {player}, {opponent}, {color}.
+
+Selection:
+  * difference = directional difference of this side (WIN lead / LOSS deficit)
+  * sources = profile first, then ticked archetypes in order
+  * for every source find the earliest matching category and nearest numeric
+    key; categories are tried WIN/LOSS, then legacy, then default
+  * the global winner is the earliest category, then smallest distance;
+    ties choose one source at random
+  * a random message is taken from that ONE source; the image is then taken
+    from that SAME source. Profile/archetype media never mix.
+  * nearest-key fallback can still play a higher tier when no closer key is
+    filled; fill a low tier if you want to avoid that.
+
+ProfileGameRecord (history.json entry) fields:
+  id, gameId, date, startedAt, endedAt, color, opponentProfileId/name,
+  result ("1-0"/"0-1"/"1/2-1/2"/"*"), reason, playerScore,
+  pgn, timeControl, eloBefore, eloAfter,
+  chat[], intermissions[] (each with outcome WIN/LOSS, difference,
+  durationMs, end reason, media/message info).
+Elo update uses expected score and the profile's K. stats increments games/wins/
+losses/draws.
+
+=====================================================================
+4. DEVELOPMENT LOG
+=====================================================================
+
+[2026-11-25] ROLEPLAY MATERIAL DIFFERENCE, TIERED MEDIA, SOURCE PAIRING
+---------------------------------------------------------------------
+Owner intent (from the project brief):
+
+  "Use en croissant as a robust basis for locally playing chess against AI
+   but with added roleplaying features."
+  Profiles are characters whose media/messages/history must be hand-editable;
+  the roleplay matters more than app bookkeeping. Intermissions are the primary
+  way to show consequences of winning/losing, usually transformation on loss.
+  They must be robust curated-image/video players with stoppable clocks, and
+  move records must be copyable/formattable for writing/AI tools.
+
+Design decisions implemented:
+
+  * The triggering move decides WIN/LOSS, not the overall material sign:
+      - capture or check by White -> White WIN, Black LOSS
+      - capture or check by Black -> Black WIN, White LOSS
+    A player can therefore receive a LOSS intermission while still ahead in
+    material; that is intentional and lets the losing side react to a bad move.
+  * Material difference is measured after the move (white - black).
+  * Per-side directional difference:
+      - WIN side counts only its material lead
+      - LOSS side counts only its deficit
+    This fixes the reported bug where a +8 player received a "losing heavily"
+    LOSS tier; tier selection now uses 0 for a LOSS side that is ahead.
+  * Message/image tiers are keyed by that directional difference:
+      - message keys are exact numeric strings 0..103
+      - image subfolders may use ranges ("1-11", "5", "12+")
+  * Missing message keys fall back to the nearest non-empty key in the chosen
+    source; ties prefer the higher key.
+  * Source pairing: message and image come from the same source.
+      - sources: profile, then ticked archetypes in order
+      - one source is chosen (category priority, then nearest difference,
+        random on ties); its message and its image are used
+      - if the chosen source has no image, no image is shown; another
+        archetype's media is never substituted
+  * Threshold is per side and signed: WIN needs lead >= threshold, LOSS needs
+    deficit >= threshold. At 0 a +8 LOSS side is suppressed; tied material is
+    allowed.
+  * Duration multiplier: 1 + (mover's signed difference x setting / 2),
+    clamped at 0; base duration x severity x multiplier, with vulnerability
+    applied only to the LOSS side.
+  * Fresh-install defaults: Player 1 only, win intermissions off -> by default
+    only Player 1's LOSS intermissions play.
+
+Data and live migration:
+
+  * messages.json now has a reserved "//" key containing a tiered WIN/LOSS
+    example only (no explanatory text). It is valid JSON metadata, ignored by
+    the parser and re-added on save. Empty legacy arrays are omitted on save;
+    non-empty legacy arrays are preserved.
+  * New files contain only "//" + WIN + LOSS. Existing files were cleaned with
+    scripts/cleanup-roleplay-players.mjs:
+      - old messages backed up (messages.json.bak-<timestamp>)
+      - legacy took/lost/check/checked/default migrated into WIN["0"] /
+        LOSS["0"]
+      - invalid JSON backed up and replaced with clean files
+      - legacy images moved: took -> WIN, check -> WIN/check,
+        lost -> LOSS, checked -> LOSS/check, default kept
+      - image moves recorded in image-migration-manifest-<timestamp>.json
+      - 414 files moved, 0 conflicts; all 8 messages.json validated
+  * Manual edits to messages.json can produce invalid JSON; the app falls back
+    to empty messages for that file. Always validate after editing.
+
+Issues hit and fixed during this work:
+
+  * Absolute-gap tier bug: a +8 LOSS side picked the heavy tier. Fixed with the
+    directional difference above.
+  * Threshold ignored direction: absolute gap triggered at +8. Fixed with the
+    per-side signed threshold.
+  * Source mixing: a Pet message could show a Doll image. Fixed with
+    MediaSource pairing.
+  * Manual JSON syntax errors: missing commas in a user-edited messages.json.
+    Fixed in place; content preserved.
+  * JSON has no comments; the old comment text was confusing. Replaced with a
+    structured example object.
+
+Verification:
+
+  * pnpm test: 124 tests pass (roleplay material/threshold/source-pairing and
+    timing suites included).
+  * pnpm lint:ci: 0 errors.
+  * pnpm build-vite: succeeds.
+  * All 8 live messages.json files parse through the app schema.
+
+[2026-11-25] INTERMISSION AUDIO LEAK FIX, VIDEO SOUND CONTROLS, MATCH REPORT
+----------------------------------------------------------------------
+1) Mysterious startup ticking (low priority)
+
+   Symptom: after opening the app with no match loaded, intermission ticks were
+   sometimes heard for roughly 20-60 seconds.
+
+   Cause: the inline IntermissionOverlay keeps its Web Audio metronome running
+   while the main window is hidden/minimized; previously only phase changes or
+   unmount stopped it.
+
+   Fix: visibilitychange now stops the ticker on hide and restarts it from the
+   same beat anchor when visible again. startTickTicker also accepts
+   maxDurationMs so a leaked ticker dies at the intermission's own duration.
+
+2) Video playback and sound controls (middle priority)
+
+   - Videos were muted with no way to unmute and had no preload hint.
+   - Added intermissionSoundEnabledAtom (default false) and
+     intermissionVolumeAtom (default 0.7), persisted like other settings.
+   - LocalMedia now accepts muted/volume, applies them to the video element, and
+     renders videos with preload="auto", disablePictureInPicture and
+     disableRemotePlayback.
+   - Both intermission roots (inline overlay and fullscreen window) show a
+     speaker toggle plus a volume slider when a shown side has a video. The
+     default remains muted so autoplay works; enabling sound is the required
+     user gesture.
+   - Known platform limitation: the Linux WEBKIT_DISABLE_DMABUF_RENDERER=1
+     workaround disables GPU compositing, so very heavy videos can still be
+     CPU-bound and stutter.
+
+3) Natural-language match report (middle priority)
+
+   - New src/utils/matchReport.ts builds a copyable text report:
+     * headers (players, event, site, date, time control, Elo, result);
+     * one line per mainline move in natural language ("White knight takes
+       Black bishop on c3, check.");
+     * SAN for reference, material difference after the move, and the engine
+       evaluation when the node already has an analysis score.
+   - describeMove() uses chessops to identify castling, captures (including en
+     passant), promotions and check/checkmate instead of relying on raw SAN.
+   - BoardControls gains a Match report button that opens MatchReportModal with
+     a read-only preview and a Copy button (Tauri clipboard).
+   - Tests: src/utils/tests/matchReport.test.ts covers ordinary moves,
+     captures, check, SAN and material difference.
+
+Verification: tsc clean; 126 vitest tests pass; lint:ci clean; vite build
+succeeds.
+
+[2026-11-25] INTERMISSION TIMING / SYNCHRONIZATION OVERHAUL
+---------------------------------------------------------
+Problem reported by the owner:
+
+  During intermissions the remaining-time readout, the pulsing dot and the
+  ticking sound were uneven/laggy. This should not tax the computer, so the
+  user asked to find the cause and make time, ticking and pulsing consistent
+  and synchronized for any BPM, without breaking intermission start/end logic
+  or the moment the timer runs out and the game resumes.
+
+Root causes found:
+
+  * Three independent clocks. Countdown used setInterval(50) + Date.now(),
+    ticks used a setTimeout chain + performance.now(), and the dot used a CSS
+    animation that began at component mount, roughly 4 s before the countdown
+    started.
+  * Half-beat phase error. @keyframes dotPulse peaked at 50% of the cycle
+    while ticks fired at 0%, so even when the phases lined up the tick landed
+    on the visual trough. With a random 90-120 BPM the 4 s head start was
+    usually not a whole number of beats either.
+  * Per-beat audio latency. Every tick reassigned player.src and called
+    play(), forcing a new fetch/decode; on Linux the in-app HTTP sound server
+    re-reads the MP3 from disk per request, so startup delay varied each beat.
+  * Throttle/bounds. playSound() applies a global 75 ms throttle and BPM
+    settings had no min/max, so high BPM could drop ticks and corrupted/NaN
+    BPM could produce invalid CSS durations and a runaway tick loop.
+  * Render storm. The whole overlay re-rendered 20 times/s (media, scroll
+    area, progress), which made the display cadence feel uneven.
+
+Changes made:
+
+  src/utils/intermissionTiming.ts (new):
+    MIN_BPM=1, MAX_BPM=600, DEFAULT_BPM=90, BEAT_LEAD_MS=60,
+    normalizeBpm(), randomBpm(), bpmToIntervalMs(), remainingTenthsAt(),
+    createDeadlineTimer() (chained past the browser setTimeout limit).
+
+  src/components/roleplay/IntermissionWindow.tsx:
+    - one monotonic performance.now() timeline anchor captured in a layout
+      effect when phase becomes "main";
+    - per-side absolute timeout timers calling endSide(side, "timeout");
+      endSide stays idempotent and clears its deadline on manual end;
+    - rAF countdown updates state only when the displayed 0.1 s cell changes;
+    - phase-gated .pulsing class so the dot starts exactly with the main phase;
+    - visibilitychange/focus handlers re-check deadlines after hidden windows;
+    - fixed the separate-window component's --pulse-duration -> --dot-duration
+      variable mismatch and added the missing .pulsing gate.
+
+  src/components/roleplay/IntermissionWindow.module.css:
+    - dotPulse now peaks at 0%/100% (peak = beat), animation only under
+      .pulsing .dot, reduced-motion override updated, tabular-nums timer.
+
+  src/utils/sound.ts:
+    - preloads and decodes the move sound once; Web Audio lookahead scheduler
+      (25 ms interval, 150 ms window) schedules ticks against the shared
+      anchor and skips missed beats instead of firing a burst;
+    - first-gesture AudioContext unlock installed at module load;
+    - HTMLAudioElement fallback pool; silent failure is safe;
+    - ticks bypass the 75 ms playSound throttle.
+
+  src/hooks/useRoleplayGame.ts + src/components/settings/SettingsPage.tsx:
+    - payload.pulseBpm comes from randomBpm() (normalized);
+    - BPM settings gain min/max/step = 1..600.
+
+  Tauri:
+    - src-tauri/capabilities/main.json gains fs:scope-resource-recursive so
+      the bundled tick can be read directly;
+    - src-tauri/src/sound.rs adds Access-Control-Allow-Origin to responses
+      for the fetch fallback path.
+
+Why start/end timing is preserved:
+
+  * Backend clock is paused at intermission creation (unchanged).
+  * 1 s intro -> 3 s fade-in -> "main" starts at T0 (unchanged; no awaits
+    are added before T0, so the countdown and deadlines start together).
+  * Each shown side's deadline is T0 + side.duration. When it fires,
+    endSide(side, "timeout") marks the side ended. The other side keeps
+    counting/ticking if it still has time.
+  * When all shown sides ended, the existing 3 s "out" fade runs, then
+    onEnded -> completeSide -> finishIntermission -> resumeClock.
+    Total pause overhead is 7 s; the watchdog at duration + 12 s keeps a
+    5 s margin.
+  * Rendering and audio cannot extend or delay the intermission: deadlines,
+    the watchdog and the visibility re-checks are real timers.
+  * Existing behavior preserved: the game still resumes after the countdown
+    plus the 3 s fade, and the backend watchdog remains the backstop.
+
+Verification performed:
+
+  * tsc --noEmit, vite build and cargo check all pass.
+  * vitest: 119 tests pass, including 10 new tests in
+    src/utils/tests/intermissionTiming.test.ts.
+  * oxfmt --check clean; oxlint reports no new errors or warnings.
+  * Manual GUI verification is still recommended for dot/tick alignment at
+    several BPM values and for confirming audio on each platform.
+
+Known limitations / follow-ups:
+
+  * The Linux WEBKIT_DISABLE_DMABUF_RENDERER=1 workaround in
+    src-tauri/src/main.rs is unchanged. It disables GPU/DMABUF compositing
+    and may still make fullscreen video/animation heavy. Removing it needs a
+    real-machine crash test because the original crash involved the now
+    unused separate intermission windows.
+  * The separate intermission webview path (intermission.html,
+    openIntermissionWindow / close helpers, and the default IntermissionWindow
+    export) is currently unused but kept compiling; only its pulse CSS variable
+    was fixed here.
+  * Extreme BPM inputs are clamped to 1..600 rather than honored literally;
+    this is deliberate and what guarantees finite, bounded scheduling. Change
+    MIN_BPM / MAX_BPM in src/utils/intermissionTiming.ts if a wider range is
+    ever desired.
+
+=====================================================================
+5. ROLEPLAY LIMITATIONS / HAND-EDITING NOTES
+=====================================================================
+
+  * messages.json must be valid JSON. If parsing fails, the app treats that
+    file as empty (legacy content can be lost until fixed). Use the Profile
+    Messages tab where possible.
+  * The "//" key is ignored metadata; deleting it is safe and it is re-added
+    when the app saves.
+  * Message keys are exact numeric difference strings; "1-11" style ranges are
+    only valid as image subfolder names.
+  * Nearest-key fallback means a single high tier will be used for lower gaps;
+    fill a low tier (e.g. "0") to give mild messages a place to live.
+  * Source pairing is strict: a chosen archetype's message never borrows an
+    image from another archetype. If the message source has no media, the
+    intermission shows no image.
+  * Threshold 0 allows tied material. Set it to 1 to require an actual
+    lead/deficit.
+  * Intermission history stores per-side directional difference and outcome;
+    older history entries without them get defaults.
+  * A LOSS side can still receive a LOSS intermission while ahead overall (the
+    triggering move decides WIN/LOSS); tier 0 is used in that case.
+  * On Linux/WebKit the WEBKIT_DISABLE_DMABUF_RENDERER=1 workaround disables
+    GPU/DMABUF compositing; very heavy/long videos can still stutter because
+    decoding is CPU-bound. Re-encoding to a lighter codec/resolution or testing
+    without the workaround on real hardware is the practical mitigation.
+  * Intermission video sound is off by default and requires clicking the speaker
+    icon (a user gesture) before the browser will allow audio.
+  * The natural-language match report is generated from the current tree; engine
+    evaluation is included only when a node already has an analysis score.
+

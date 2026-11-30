@@ -7,13 +7,15 @@ import {
   Group,
   Progress,
   ScrollArea,
+  Slider,
   Stack,
   Text,
   Title,
 } from "@mantine/core";
-import { IconX } from "@tabler/icons-react";
+import { IconVolume, IconVolumeOff, IconX } from "@tabler/icons-react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useAtom } from "jotai";
 import {
   type CSSProperties,
   useCallback,
@@ -24,6 +26,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import LocalMedia from "@/components/common/LocalMedia";
+import { intermissionSoundEnabledAtom, intermissionVolumeAtom } from "@/state/atoms";
 import {
   BEAT_LEAD_MS,
   bpmToIntervalMs,
@@ -31,13 +34,48 @@ import {
   remainingTenthsAt,
 } from "@/utils/intermissionTiming";
 import { prepareTick, startTickTicker } from "@/utils/sound";
-import type { GameSide, IntermissionEndReason } from "@/utils/playerProfile";
+import { type GameSide, type IntermissionEndReason, isVideoFileName } from "@/utils/playerProfile";
 import {
   emitIntermissionEnded,
   INTERMISSION_UPDATE_EVENT,
   type IntermissionPayload,
 } from "./intermissionWindow";
 import classes from "./IntermissionWindow.module.css";
+
+function useIntermissionSound() {
+  const [enabled, setEnabled] = useAtom(intermissionSoundEnabledAtom);
+  const [volume, setVolume] = useAtom(intermissionVolumeAtom);
+  return { enabled, setEnabled, volume, setVolume };
+}
+
+function IntermissionSoundControls({ hasVideo }: { hasVideo: boolean }) {
+  const { t } = useTranslation();
+  const { enabled, setEnabled, volume, setVolume } = useIntermissionSound();
+
+  if (!hasVideo) {
+    return null;
+  }
+
+  return (
+    <Group className={classes.soundControls} gap="xs">
+      <ActionIcon
+        onClick={() => setEnabled((value) => !value)}
+        aria-label={t("Roleplay.ToggleSound")}
+      >
+        {enabled ? <IconVolume size="1.2rem" /> : <IconVolumeOff size="1.2rem" />}
+      </ActionIcon>
+      <Slider
+        w={90}
+        min={0}
+        max={1}
+        step={0.05}
+        value={volume}
+        onChange={setVolume}
+        aria-label={t("Roleplay.Volume")}
+      />
+    </Group>
+  );
+}
 
 type SideState = {
   ended: boolean;
@@ -59,6 +97,7 @@ function SidePanel({
   onMediaError: (side: GameSide) => void;
 }) {
   const { t } = useTranslation();
+  const { enabled: soundEnabled, volume } = useIntermissionSound();
   const sidePayload = payload.sides[side];
   const label = side === "white" ? t("Roleplay.White") : t("Roleplay.Black");
 
@@ -98,7 +137,9 @@ function SidePanel({
           src={sidePayload.image}
           alt={sidePayload.profileName}
           className={classes.media}
-          videoProps={{ autoPlay: true, loop: true, muted: true, playsInline: true }}
+          videoProps={{ autoPlay: true, loop: true, playsInline: true }}
+          muted={!soundEnabled}
+          volume={volume}
           onError={() => onMediaError(side)}
         />
       ) : (
@@ -192,6 +233,7 @@ export function IntermissionOverlay({
     white: (() => void) | null;
     black: (() => void) | null;
   }>({ white: null, black: null });
+  const tickerStopRef = useRef<(() => void) | null>(null);
   const reasonsRef = useRef<{ white: IntermissionEndReason; black: IntermissionEndReason }>({
     white: "closed",
     black: "closed",
@@ -295,20 +337,53 @@ export function IntermissionOverlay({
       );
     }
 
-    const stopTicker = startTickTicker({
+    tickerStopRef.current = startTickTicker({
       startPerfMs: startPerf,
       intervalMs,
       leadMs: BEAT_LEAD_MS,
+      maxDurationMs: Math.max(payload.sides.white.durationMs, payload.sides.black.durationMs),
     });
 
     return () => {
-      stopTicker();
+      tickerStopRef.current?.();
+      tickerStopRef.current = null;
       for (const side of ["white", "black"] as const) {
         deadlineCleanups[side]?.();
         deadlineCleanups[side] = null;
       }
       timelineRef.current = null;
     };
+  }, [phase, payload]);
+
+  // A hidden/minimized window must not keep the metronome running in the
+  // background. Stop it on hide and restart on return using the same anchor;
+  // missed beats are skipped by the scheduler.
+  useEffect(() => {
+    if (phase !== "main") {
+      return;
+    }
+    const handleVisibility = () => {
+      const timeline = timelineRef.current;
+      if (!timeline || timeline.id !== payload.id) {
+        return;
+      }
+      if (document.visibilityState === "hidden") {
+        tickerStopRef.current?.();
+        tickerStopRef.current = null;
+        return;
+      }
+      if (tickerStopRef.current) {
+        return;
+      }
+      tickerStopRef.current = startTickTicker({
+        startPerfMs: timeline.startPerf,
+        intervalMs: bpmToIntervalMs(payload.pulseBpm),
+        leadMs: BEAT_LEAD_MS,
+        maxDurationMs: Math.max(payload.sides.white.durationMs, payload.sides.black.durationMs),
+      });
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
   }, [phase, payload]);
 
   // Paint the countdown in tenths only, isolated from the media tree.
@@ -410,6 +485,11 @@ export function IntermissionOverlay({
         <ActionIcon className={classes.close} onClick={closeAll} aria-label={t("Common.Close")}>
           <IconX size="1.2rem" />
         </ActionIcon>
+        <IntermissionSoundControls
+          hasVideo={(["white", "black"] as const).some(
+            (side) => payload.show[side] && isVideoFileName(payload.sides[side].image ?? ""),
+          )}
+        />
         <Box className={classes.halves}>
           <SidePanel
             payload={payload}
@@ -646,6 +726,12 @@ export default function IntermissionWindow({ payload }: { payload: IntermissionP
       <ActionIcon className={classes.close} onClick={closeAll} aria-label={t("Common.Close")}>
         <IconX size="1.2rem" />
       </ActionIcon>
+      <IntermissionSoundControls
+        hasVideo={(["white", "black"] as const).some(
+          (side) =>
+            currentPayload.show[side] && isVideoFileName(currentPayload.sides[side].image ?? ""),
+        )}
+      />
       <Box className={classes.halves}>
         <SidePanel
           payload={currentPayload}

@@ -7,6 +7,7 @@ import {
   IconEdit,
   IconEditOff,
   IconEraser,
+  IconFileText,
   IconSwitchVertical,
   IconTarget,
   IconZoomCheck,
@@ -17,7 +18,7 @@ import { writeFile } from "@tauri-apps/plugin-fs";
 import { error } from "@tauri-apps/plugin-log";
 import domtoimage from "dom-to-image-more";
 import { useAtom, useAtomValue, useSetAtom } from "jotai";
-import { memo, useContext, useRef, useState } from "react";
+import { memo, useContext, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
 import { TreeStateContext } from "@/components/common/TreeStateContext";
@@ -30,7 +31,9 @@ import {
 } from "@/state/atoms";
 import { keyMapAtom } from "@/state/keybinds";
 import { getPGN } from "@/utils/chess";
+import { buildMatchReport } from "@/utils/matchReport";
 import { createTab } from "@/utils/tabs";
+import MatchReportModal from "./MatchReportModal";
 
 interface BoardControlsProps {
   editingMode: boolean;
@@ -62,6 +65,8 @@ function BoardControls({
   const selectedPosition = useStore(store, (s) => s.position);
   const setHeaders = useStore(store, (s) => s.setHeaders);
   const clearShapes = useStore(store, (s) => s.clearShapes);
+  const matchReport = useMemo(() => buildMatchReport(root, headers), [root, headers]);
+  const [matchReportOpen, setMatchReportOpen] = useState(false);
 
   const keyMap = useAtomValue(keyMapAtom);
   const [currentTab, setCurrentTab] = useAtom(currentTabAtom);
@@ -154,69 +159,84 @@ function BoardControls({
   };
 
   return (
-    <Stack gap={4} align="center">
-      <Tooltip position="right" label={t("Board.Action.TakeSnapshot")}>
-        <ActionIcon onClick={() => takeSnapshot()}>
-          <IconCamera size="1.2rem" />
-        </ActionIcon>
-      </Tooltip>
-      {canTakeBack && onTakeBack && (
-        <Tooltip label="Take Back" position="right">
-          <ActionIcon onClick={() => onTakeBack()}>
-            <IconArrowBack />
+    <>
+      <Stack gap={4} align="center">
+        <Tooltip position="right" label={t("Board.Action.TakeSnapshot")}>
+          <ActionIcon onClick={() => takeSnapshot()}>
+            <IconCamera size="1.2rem" />
           </ActionIcon>
         </Tooltip>
-      )}
-      <Tooltip position="right" label={modeActionLabel}>
-        <ActionIcon
-          onClick={changeTabType}
-          aria-label={modeActionLabel}
-          aria-busy={isCreatingPlayTab}
-          loading={isCreatingPlayTab}
-        >
-          {currentTab?.type === "analysis" ? (
-            <IconTarget size="1.2rem" />
-          ) : (
-            <IconZoomCheck size="1.2rem" />
-          )}
-        </ActionIcon>
-      </Tooltip>
-      {!eraseDrawablesOnClick && (
-        <Tooltip position="right" label={t("Board.Action.ClearDrawings")}>
-          <ActionIcon onClick={() => clearShapes()}>
-            <IconEraser size="1.2rem" />
+        {canTakeBack && onTakeBack && (
+          <Tooltip label="Take Back" position="right">
+            <ActionIcon onClick={() => onTakeBack()}>
+              <IconArrowBack />
+            </ActionIcon>
+          </Tooltip>
+        )}
+        <Tooltip position="right" label={t("Board.Action.MatchReport")}>
+          <ActionIcon onClick={() => setMatchReportOpen(true)}>
+            <IconFileText size="1.2rem" />
           </ActionIcon>
         </Tooltip>
-      )}
-      {(!disableVariations || allowEditing) && (
-        <Tooltip position="right" label={t("Board.Action.EditPosition")}>
-          <ActionIcon onClick={() => toggleEditingMode()}>
-            {editingMode ? <IconEditOff size="1.2rem" /> : <IconEdit size="1.2rem" />}
-          </ActionIcon>
-        </Tooltip>
-      )}
-
-      {saveFile && (
-        <Tooltip position="right" label={t("Board.Action.SavePGN", { key: keyMap.SAVE_FILE.keys })}>
+        <Tooltip position="right" label={modeActionLabel}>
           <ActionIcon
-            onClick={() => saveFile()}
-            variant={dirty && !autoSave ? "default" : "transparent"}
+            onClick={changeTabType}
+            aria-label={modeActionLabel}
+            aria-busy={isCreatingPlayTab}
+            loading={isCreatingPlayTab}
           >
-            <IconDeviceFloppy size="1.2rem" />
+            {currentTab?.type === "analysis" ? (
+              <IconTarget size="1.2rem" />
+            ) : (
+              <IconZoomCheck size="1.2rem" />
+            )}
           </ActionIcon>
         </Tooltip>
-      )}
-      <Tooltip
-        position="right"
-        label={t("Board.Action.FlipBoard", {
-          key: keyMap.SWAP_ORIENTATION.keys,
-        })}
-      >
-        <ActionIcon onClick={() => toggleOrientation()}>
-          <IconSwitchVertical size="1.2rem" />
-        </ActionIcon>
-      </Tooltip>
-    </Stack>
+        {!eraseDrawablesOnClick && (
+          <Tooltip position="right" label={t("Board.Action.ClearDrawings")}>
+            <ActionIcon onClick={() => clearShapes()}>
+              <IconEraser size="1.2rem" />
+            </ActionIcon>
+          </Tooltip>
+        )}
+        {(!disableVariations || allowEditing) && (
+          <Tooltip position="right" label={t("Board.Action.EditPosition")}>
+            <ActionIcon onClick={() => toggleEditingMode()}>
+              {editingMode ? <IconEditOff size="1.2rem" /> : <IconEdit size="1.2rem" />}
+            </ActionIcon>
+          </Tooltip>
+        )}
+
+        {saveFile && (
+          <Tooltip
+            position="right"
+            label={t("Board.Action.SavePGN", { key: keyMap.SAVE_FILE.keys })}
+          >
+            <ActionIcon
+              onClick={() => saveFile()}
+              variant={dirty && !autoSave ? "default" : "transparent"}
+            >
+              <IconDeviceFloppy size="1.2rem" />
+            </ActionIcon>
+          </Tooltip>
+        )}
+        <Tooltip
+          position="right"
+          label={t("Board.Action.FlipBoard", {
+            key: keyMap.SWAP_ORIENTATION.keys,
+          })}
+        >
+          <ActionIcon onClick={() => toggleOrientation()}>
+            <IconSwitchVertical size="1.2rem" />
+          </ActionIcon>
+        </Tooltip>
+      </Stack>
+      <MatchReportModal
+        opened={matchReportOpen}
+        onClose={() => setMatchReportOpen(false)}
+        text={matchReport}
+      />
+    </>
   );
 }
 
